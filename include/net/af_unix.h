@@ -71,6 +71,18 @@ struct unix_sock {
 #if IS_ENABLED(CONFIG_AF_UNIX_OOB)
 	struct sk_buff		*oob_skb;
 #endif
+	/*
+	 * UINTR receiver bound to this socket via SIOCUNIXUINTR.
+	 * When data is queued on this socket the kernel additionally
+	 * sends a user interrupt to this task on uintr_uvec.  Holds a
+	 * reference (get_task_struct); released on unbind or socket
+	 * release.  Access is lockless: writers use smp_store_release(),
+	 * readers (the sendmsg path) use smp_load_acquire().  The pointer
+	 * itself is word-sized so store/load are atomic on all
+	 * architectures.
+	 */
+	struct task_struct	*uintr_task;
+	u8			uintr_uvec;
 };
 
 static inline struct unix_sock *unix_sk(const struct sock *sk)

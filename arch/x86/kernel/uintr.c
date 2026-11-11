@@ -1241,6 +1241,85 @@ int uintr_kern_notify(struct task_struct *task)
 EXPORT_SYMBOL_GPL(uintr_kern_notify);
 
 /**
+ * uintr_task_is_receiver - Check whether a task is a UINTR receiver.
+ * @task: target task
+ *
+ * Returns true if the task has registered a UINTR handler and at least
+ * one vector, i.e. uintr_kern_notify() would succeed against it.
+ */
+bool uintr_task_is_receiver(struct task_struct *task)
+{
+	struct uintr_upid_ctx *upid_ctx;
+
+	if (!is_uintr_receiver(task))
+		return false;
+
+	upid_ctx = task->thread.upid_ctx;
+	if (!upid_ctx || !upid_ctx->receiver_active)
+		return false;
+
+	return find_first_bit((unsigned long *)&upid_ctx->uvec_mask,
+			      UINTR_MAX_UVEC_NR) < UINTR_MAX_UVEC_NR;
+}
+EXPORT_SYMBOL_GPL(uintr_task_is_receiver);
+
+/**
+ * uintr_task_has_vector - Check whether a receiver registered a vector.
+ * @task: target task
+ * @uvec: user interrupt vector number (0..UINTR_MAX_UVEC_NR-1)
+ *
+ * Returns true if @task is an active UINTR receiver and @uvec is set in
+ * its UPID vector mask.  Subsystems that bind a sender to a specific
+ * vector should validate the vector at bind time with this helper.
+ */
+bool uintr_task_has_vector(struct task_struct *task, u8 uvec)
+{
+	struct uintr_upid_ctx *upid_ctx;
+
+	if (uvec >= UINTR_MAX_UVEC_NR)
+		return false;
+	if (!is_uintr_receiver(task))
+		return false;
+
+	upid_ctx = task->thread.upid_ctx;
+	if (!upid_ctx || !upid_ctx->receiver_active)
+		return false;
+
+	return test_bit(uvec, (unsigned long *)&upid_ctx->uvec_mask);
+}
+EXPORT_SYMBOL_GPL(uintr_task_has_vector);
+
+/**
+ * uintr_kern_notify_vec - Send a user interrupt on a specific vector.
+ * @task: target task
+ * @uvec: vector the receiver registered for this notification source
+ *
+ * Vector-explicit variant of uintr_kern_notify(): lets different kernel
+ * notification sources use different vectors so the receiver's handler
+ * can discriminate them by its @vector argument instead of by timing
+ * conventions.  The vector must be set in the receiver's UPID mask
+ * (see uintr_task_has_vector()).
+ *
+ * Returns 0 on success, -EINVAL if the task is not a UINTR receiver or
+ * the vector is not registered.
+ */
+int uintr_kern_notify_vec(struct task_struct *task, u8 uvec)
+{
+	struct uintr_upid_ctx *upid_ctx;
+
+	if (!uintr_task_has_vector(task, uvec))
+		return -EINVAL;
+
+	upid_ctx = task->thread.upid_ctx;
+
+	pr_debug("notify: kernel notifying task %d uvec %d\n",
+		 task->pid, uvec);
+
+	return uintr_notify_receiver(uvec, upid_ctx);
+}
+EXPORT_SYMBOL_GPL(uintr_kern_notify_vec);
+
+/**
  * uvecfd_fget - Acquire a reference of an uvecfd file descriptor.
  * @fd: [in] uvecfd file descriptor.
  *

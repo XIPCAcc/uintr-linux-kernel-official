@@ -115,8 +115,13 @@
 #include <linux/freezer.h>
 #include <linux/file.h>
 #include <linux/btf_ids.h>
+#include <linux/pid.h>
+#include <linux/sched/task.h>
+#include <linux/uintr.h>
 
 #include "scm.h"
+
+static void unix_uintr_notify(struct sock *sk);
 
 static atomic_long_t unix_nr_socks;
 static struct hlist_head bsd_socket_buckets[UNIX_HASH_SIZE / 2];
@@ -586,6 +591,11 @@ static void unix_sock_destructor(struct sock *sk)
 	if (u->addr)
 		unix_release_addr(u->addr);
 
+	if (u->uintr_task) {
+		put_task_struct(u->uintr_task);
+		u->uintr_task = NULL;
+	}
+
 	atomic_long_dec(&unix_nr_socks);
 	sock_prot_inuse_add(sock_net(sk), sk->sk_prot, -1);
 #ifdef UNIX_REFCNT_DEBUG
@@ -950,6 +960,7 @@ static struct sock *unix_create1(struct net *net, struct socket *sock, int kern,
 	init_waitqueue_head(&u->peer_wait);
 	init_waitqueue_func_entry(&u->peer_wake, unix_dgram_peer_wake_relay);
 	memset(&u->scm_stat, 0, sizeof(struct scm_stat));
+	u->uintr_task = NULL;
 	unix_insert_unbound_socket(net, sk);
 
 	sock_prot_inuse_add(net, sk->sk_prot, 1);
@@ -1598,6 +1609,7 @@ restart:
 	spin_unlock(&other->sk_receive_queue.lock);
 	unix_state_unlock(other);
 	other->sk_data_ready(other);
+	unix_uintr_notify(other);
 	sock_put(other);
 	return 0;
 
@@ -2043,6 +2055,7 @@ restart_locked:
 	skb_queue_tail(&other->sk_receive_queue, skb);
 	unix_state_unlock(other);
 	other->sk_data_ready(other);
+	unix_uintr_notify(other);
 	sock_put(other);
 	scm_destroy(&scm);
 	return len;
@@ -2107,6 +2120,7 @@ static int queue_oob(struct socket *sock, struct msghdr *msg, struct sock *other
 	sk_send_sigurg(other);
 	unix_state_unlock(other);
 	other->sk_data_ready(other);
+	unix_uintr_notify(other);
 
 	return err;
 }
@@ -2199,6 +2213,7 @@ static int unix_stream_sendmsg(struct socket *sock, struct msghdr *msg,
 		skb_queue_tail(&other->sk_receive_queue, skb);
 		unix_state_unlock(other);
 		other->sk_data_ready(other);
+		unix_uintr_notify(other);
 		sent += size;
 	}
 
@@ -2327,6 +2342,7 @@ alloc_skb:
 	mutex_unlock(&unix_sk(other)->iolock);
 
 	other->sk_data_ready(other);
+	unix_uintr_notify(other);
 	scm_destroy(&scm);
 	return size;
 
@@ -3079,6 +3095,84 @@ out:
 	return fd;
 }
 
+/*
+ * Send a user interrupt to the UINTR receiver bound to this socket, if any.
+ *
+ * Called from the sendmsg path after data has been queued on @sk's
+ * receive queue and sk_data_ready() has woken any poll/epoll waiters.
+ * The UINTR is an additional, lower-latency notification: it delivers
+ * directly to user mode without scheduling the task.
+ *
+ * The notification is posted on the vector chosen at bind time, so the
+ * receiver's handler can tell this source apart from others (e.g. the
+ * tty Ctrl-C path, which uses the lowest registered vector).
+ *
+ * Lockless: the task pointer is loaded with acquire semantics, which
+ * also orders the uintr_uvec write done at bind time before this load.
+ * The task itself is kept alive by the get_task_struct() reference
+ * taken at bind time and released in unix_sock_destructor().
+ */
+static void unix_uintr_notify(struct sock *sk)
+{
+	struct unix_sock *u = unix_sk(sk);
+	struct task_struct *task;
+
+	task = smp_load_acquire(&u->uintr_task);
+	if (task)
+		uintr_kern_notify_vec(task, u->uintr_uvec);
+}
+
+/*
+ * Bind or unbind a UINTR receiver task to a unix socket.
+ *
+ * @pid == 0: unbind (release the previous task reference).
+ * @pid  > 0: look up the task by pid and bind it; data-ready
+ *            notifications are posted on vector @uvec, which the task
+ *            must have registered beforehand.
+ *
+ * Returns 0 on success, -ESRCH if the pid does not exist, -EINVAL if
+ * the task is not a UINTR receiver or @uvec is not registered.
+ */
+static int unix_set_uintr_receiver(struct unix_sock *u, pid_t pid, u8 uvec)
+{
+	struct task_struct *task, *old;
+
+	if (pid == 0) {
+		old = smp_load_acquire(&u->uintr_task);
+		smp_store_release(&u->uintr_task, NULL);
+		if (old)
+			put_task_struct(old);
+		return 0;
+	}
+
+	rcu_read_lock();
+	task = find_task_by_vpid(pid);
+	if (task)
+		get_task_struct(task);
+	rcu_read_unlock();
+
+	if (!task)
+		return -ESRCH;
+
+	/*
+	 * Validate early: the vector must be registered by the receiver,
+	 * otherwise notifications would silently fail at send time.
+	 * This also covers the "not a UINTR receiver" case.
+	 */
+	if (!uintr_task_has_vector(task, uvec)) {
+		put_task_struct(task);
+		return -EINVAL;
+	}
+
+	u->uintr_uvec = uvec;
+	old = smp_load_acquire(&u->uintr_task);
+	smp_store_release(&u->uintr_task, task);
+	if (old)
+		put_task_struct(old);
+
+	return 0;
+}
+
 static int unix_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
 {
 	struct sock *sk = sock->sk;
@@ -3100,6 +3194,20 @@ static int unix_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
 	case SIOCUNIXFILE:
 		err = unix_open_file(sk);
 		break;
+	case SIOCUNIXUINTR: {
+		struct unix_uintr_bind b;
+
+		if (copy_from_user(&b, (void __user *)arg, sizeof(b))) {
+			err = -EFAULT;
+			break;
+		}
+		if (b.uvec >= 64) {	/* UINTR vectors are 0..63 */
+			err = -EINVAL;
+			break;
+		}
+		err = unix_set_uintr_receiver(unix_sk(sk), b.pid, (u8)b.uvec);
+		break;
+	}
 #if IS_ENABLED(CONFIG_AF_UNIX_OOB)
 	case SIOCATMARK:
 		{
