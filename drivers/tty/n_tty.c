@@ -1079,8 +1079,14 @@ static void __isig(int sig, struct tty_struct *tty)
 {
 	struct pid *tty_pgrp = tty_get_pgrp(tty);
 	if (tty_pgrp) {
-		kill_pgrp(tty_pgrp, sig, 1);
-		uintr_notify_pgrp(tty_pgrp);
+		/*
+		 * kernel.uintr_isig_mode picks one delivery mechanism:
+		 * 0 = signal (default), 1 = user interrupt.
+		 */
+		if (uintr_isig_mode)
+			uintr_notify_pgrp(tty_pgrp);
+		else
+			kill_pgrp(tty_pgrp, sig, 1);
 		put_pid(tty_pgrp);
 	}
 }

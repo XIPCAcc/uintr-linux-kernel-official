@@ -1001,6 +1001,15 @@ static void complete_signal(int sig, struct task_struct *p, enum pid_type type)
 	struct task_struct *t;
 
 	/*
+	 * Optional UINTR doorbell for any signal source (kill, timers,
+	 * tty, ...).  Done before the wake-up decision so that even
+	 * blocked signals (no wake-up needed) still notify a running
+	 * receiver; sigpending() tells the handler which signal arrived.
+	 */
+	if (uintr_signal_mode)
+		uintr_kern_notify_vec(p, (u8)uintr_signal_uvec);
+
+	/*
 	 * Now find a thread we can wake up to take the signal off the queue.
 	 *
 	 * If the main thread wants the signal, it gets first crack.
@@ -1465,6 +1474,33 @@ int __kill_pgrp_info(int sig, struct kernel_siginfo *info, struct pid *pgrp)
 	} while_each_pid_task(pgrp, PIDTYPE_PGID, p);
 	return success ? 0 : retval;
 }
+
+/*
+ * Selects how a tty-generated signal (^C/^\/^Z) is delivered to the
+ * foreground process group. The two paths are mutually exclusive so that
+ * either mechanism can be measured in isolation.
+ *
+ *   0 - deliver the signal only (traditional behaviour, default)
+ *   1 - deliver a UINTR only, no signal
+ *
+ * Exposed as kernel.uintr_isig_mode.
+ */
+int uintr_isig_mode __read_mostly;
+
+/*
+ * When nonzero, every signal that is queued to a task additionally
+ * posts a user interrupt (UINTR) to that task on vector
+ * uintr_signal_uvec, turning signal delivery into a doorbell: the
+ * receiver's UINTR handler fires immediately (even if the signal is
+ * blocked) and can inspect sigpending() to find out what arrived.
+ * Signal semantics are unchanged: the signal stays pending and is
+ * delivered through the normal path as before.  Tasks that are not
+ * UINTR receivers or did not register uintr_signal_uvec are unaffected.
+ *
+ * Exposed as kernel.uintr_signal_mode / kernel.uintr_signal_uvec.
+ */
+int uintr_signal_mode __read_mostly;
+int uintr_signal_uvec __read_mostly;
 
 /**
  * uintr_notify_pgrp - Send a UINTR to every thread in a process group.
