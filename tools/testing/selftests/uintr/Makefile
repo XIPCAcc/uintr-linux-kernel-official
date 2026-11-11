@@ -16,7 +16,9 @@ TEST_GEN_PROGS = ipc_base \
 	syscall_alt_stack \
 	syscall_ipi_fd \
 	syscall_blocking \
-	tty_isig
+	tty_isig \
+	tty_isig_latency \
+	uds_uintr_test
 
 TEST_GEN_PROGS_EXTENDED = context_switch_ipc
 

@@ -10,4 +10,10 @@ syscall_alt_stack
 syscall_ipi_fd
 syscall_blocking
 tty_isig
+tty_isig_latency
+uds_uintr_test
 context_switch_ipc
+latency_mode*.csv
+latency_mode*.csv.bak
+latency_*.png
+latency_plot.html
