@@ -140,6 +140,7 @@
 #include <net/busy_poll.h>
 
 #include <linux/ethtool.h>
+#include <linux/uintr.h>
 
 #include "dev.h"
 
@@ -2067,6 +2068,15 @@ static void __sk_destruct(struct rcu_head *head)
 	if (sk->sk_destruct)
 		sk->sk_destruct(sk);
 
+#ifdef CONFIG_X86_USER_INTERRUPTS
+	if (sk->sk_uintr_upid) {
+		struct uintr_upid_ctx *upid_ctx = sk->sk_uintr_upid;
+
+		WRITE_ONCE(sk->sk_uintr_upid, NULL);
+		uintr_upid_put(upid_ctx);
+	}
+#endif
+
 	filter = rcu_dereference_check(sk->sk_filter,
 				       refcount_read(&sk->sk_wmem_alloc) == 0);
 	if (filter) {
@@ -2176,6 +2186,16 @@ struct sock *sk_clone_lock(const struct sock *sk, const gfp_t priority)
 		goto out;
 
 	sock_copy(newsk, sk);
+
+#ifdef CONFIG_X86_USER_INTERRUPTS
+	/*
+	 * A UINTR binding belongs to the socket it was requested on and is
+	 * not inherited by children created for accepted connections.  The
+	 * parent keeps owning its reference.
+	 */
+	newsk->sk_uintr_upid = NULL;
+	newsk->sk_uintr_uvec = 0;
+#endif
 
 	newsk->sk_prot_creator = prot;
 
@@ -3211,6 +3231,39 @@ static void sock_def_error_report(struct sock *sk)
 	rcu_read_unlock();
 }
 
+#ifdef CONFIG_X86_USER_INTERRUPTS
+/*
+ * Post a user interrupt to the receiver bound to this socket with
+ * SIOCUINTR, if any.  Runs next to the regular data-ready wakeup, in
+ * softirq context, so it must not sleep.
+ *
+ * Gated by kernel.uintr_mode: when it is 0 (the default) the UINTR
+ * path is skipped entirely on TCP sockets, so the networking fast path
+ * matches an unmodified kernel.
+ *
+ * The socket holds a UPID reference, and the last put is RCU deferred,
+ * so the RCU read-side section is enough to keep the context valid even
+ * if unbind or socket teardown runs concurrently.
+ */
+static void sock_uintr_notify(struct sock *sk)
+{
+	struct uintr_upid_ctx *upid_ctx;
+
+	if (!uintr_sock_notify_enabled())
+		return;
+
+	rcu_read_lock();
+	upid_ctx = smp_load_acquire(&sk->sk_uintr_upid);
+	if (upid_ctx)
+		uintr_kern_notify_upid(upid_ctx, READ_ONCE(sk->sk_uintr_uvec));
+	rcu_read_unlock();
+}
+#else
+static void sock_uintr_notify(struct sock *sk)
+{
+}
+#endif
+
 void sock_def_readable(struct sock *sk)
 {
 	struct socket_wq *wq;
@@ -3222,6 +3275,8 @@ void sock_def_readable(struct sock *sk)
 						EPOLLRDNORM | EPOLLRDBAND);
 	sk_wake_async(sk, SOCK_WAKE_WAITD, POLL_IN);
 	rcu_read_unlock();
+
+	sock_uintr_notify(sk);
 }
 
 static void sock_def_write_space(struct sock *sk)

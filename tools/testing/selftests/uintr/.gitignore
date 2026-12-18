@@ -10,6 +10,7 @@ syscall_alt_stack
 syscall_ipi_fd
 syscall_blocking
 tty_isig
+tcp_uintr_test
 syscall_wait_indefinite
 syscall_kernel_uif
 context_switch_ipc

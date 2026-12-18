@@ -10,6 +10,7 @@
 #include <linux/anon_inodes.h>
 #include <linux/fdtable.h>
 #include <linux/hrtimer.h>
+#include <linux/rcupdate.h>
 #include <linux/refcount.h>
 #include <linux/sched.h>
 #include <linux/sched/task.h>
@@ -81,12 +82,25 @@ inline bool is_uintr_task(struct task_struct *t)
 	return(is_uintr_receiver(t) || is_uintr_sender(t));
 }
 
-static void free_upid(struct uintr_upid_ctx *upid_ctx)
+static void free_upid_rcu(struct rcu_head *head)
 {
+	struct uintr_upid_ctx *upid_ctx = container_of(head, struct uintr_upid_ctx,
+						      rcu);
+
 	put_task_struct(upid_ctx->task);
 	kfree(upid_ctx->upid);
 	upid_ctx->upid = NULL;
 	kfree(upid_ctx);
+}
+
+/*
+ * Drop the last reference.  The context and its UPID are released after an
+ * RCU grace period because lockless users (e.g. the socket notification
+ * paths) may still be reading the context without holding a reference.
+ */
+static void free_upid(struct uintr_upid_ctx *upid_ctx)
+{
+	call_rcu(&upid_ctx->rcu, free_upid_rcu);
 }
 
 static int check_upid_ref(struct uintr_upid_ctx *upid_ctx)
@@ -1253,29 +1267,6 @@ int uintr_kern_notify(struct task_struct *task)
 EXPORT_SYMBOL_GPL(uintr_kern_notify);
 
 /**
- * uintr_task_is_receiver - Check whether a task is a UINTR receiver.
- * @task: target task
- *
- * Returns true if the task has registered a UINTR handler and at least
- * one vector, i.e. uintr_kern_notify() would succeed against it.
- */
-bool uintr_task_is_receiver(struct task_struct *task)
-{
-	struct uintr_upid_ctx *upid_ctx;
-
-	if (!is_uintr_receiver(task))
-		return false;
-
-	upid_ctx = task->thread.upid_ctx;
-	if (!upid_ctx || !upid_ctx->receiver_active)
-		return false;
-
-	return find_first_bit((unsigned long *)&upid_ctx->uvec_mask,
-			      UINTR_MAX_UVEC_NR) < UINTR_MAX_UVEC_NR;
-}
-EXPORT_SYMBOL_GPL(uintr_task_is_receiver);
-
-/**
  * uintr_task_has_vector - Check whether a receiver registered a vector.
  * @task: target task
  * @uvec: user interrupt vector number (0..UINTR_MAX_UVEC_NR-1)
@@ -1330,6 +1321,77 @@ int uintr_kern_notify_vec(struct task_struct *task, u8 uvec)
 	return uintr_notify_receiver(uvec, upid_ctx);
 }
 EXPORT_SYMBOL_GPL(uintr_kern_notify_vec);
+
+/**
+ * uintr_upid_get - Pin the UPID of a receiver for later notification.
+ * @task: receiver task, must be kept alive by the caller
+ * @uvec: vector the receiver registered for this notification source
+ *
+ * Returns a referenced context on success, or NULL if @task is not an
+ * active receiver, @uvec is not registered, or the receiver is going
+ * away.  The caller must release the context with uintr_upid_put().
+ *
+ * Taking a reference on the UPID (instead of relying on the task
+ * reference) keeps the context valid after the receiver exits, so the
+ * lockless notify path never dereferences a freed UPID.
+ */
+struct uintr_upid_ctx *uintr_upid_get(struct task_struct *task, u8 uvec)
+{
+	struct uintr_upid_ctx *upid_ctx;
+
+	if (uvec >= UINTR_MAX_UVEC_NR)
+		return NULL;
+	if (!is_uintr_receiver(task))
+		return NULL;
+
+	/*
+	 * Paired with the RCU deferred free of the context: the memory
+	 * cannot go away before the grace period elapses.
+	 */
+	rcu_read_lock();
+	upid_ctx = READ_ONCE(task->thread.upid_ctx);
+	if (!upid_ctx || !READ_ONCE(upid_ctx->receiver_active) ||
+	    !test_bit(uvec, (unsigned long *)&upid_ctx->uvec_mask) ||
+	    !refcount_inc_not_zero(&upid_ctx->refs))
+		upid_ctx = NULL;
+	rcu_read_unlock();
+
+	return upid_ctx;
+}
+EXPORT_SYMBOL_GPL(uintr_upid_get);
+
+/**
+ * uintr_upid_put - Release a reference taken by uintr_upid_get().
+ * @upid_ctx: context to release, may be NULL
+ */
+void uintr_upid_put(struct uintr_upid_ctx *upid_ctx)
+{
+	if (upid_ctx)
+		put_upid_ref(upid_ctx);
+}
+EXPORT_SYMBOL_GPL(uintr_upid_put);
+
+/**
+ * uintr_kern_notify_upid - Notify a pinned UPID on a specific vector.
+ * @upid_ctx: context pinned with uintr_upid_get()
+ * @uvec: registered vector
+ *
+ * Returns 0 on success, -EINVAL if the receiver has exited or the vector
+ * is not registered any more.  Atomic-context safe.
+ */
+int uintr_kern_notify_upid(struct uintr_upid_ctx *upid_ctx, u8 uvec)
+{
+	if (!upid_ctx || uvec >= UINTR_MAX_UVEC_NR)
+		return -EINVAL;
+	/* The receiver may have exited after the reference was taken. */
+	if (!READ_ONCE(upid_ctx->receiver_active))
+		return -EINVAL;
+	if (!test_bit(uvec, (unsigned long *)&upid_ctx->uvec_mask))
+		return -EINVAL;
+
+	return uintr_notify_receiver(uvec, upid_ctx);
+}
+EXPORT_SYMBOL_GPL(uintr_kern_notify_upid);
 
 /**
  * uvecfd_fget - Acquire a reference of an uvecfd file descriptor.
@@ -1687,7 +1749,7 @@ void uintr_free(struct task_struct *t)
 			 */
 			set_bit(UINTR_UPID_STATUS_SN, (unsigned long *)&upid_ctx->upid->nc.status);
 			uintr_remove_task_wait(t);
-			upid_ctx->receiver_active = false;
+			WRITE_ONCE(upid_ctx->receiver_active, false);
 			put_upid_ref(upid_ctx);
 		}
 

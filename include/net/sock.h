@@ -111,6 +111,7 @@ typedef struct {
 struct sock;
 struct proto;
 struct net;
+struct uintr_upid_ctx;
 
 typedef __u32 __bitwise __portpair;
 typedef __u64 __bitwise __addrpair;
@@ -514,6 +515,21 @@ struct sock {
 
 	struct socket		*sk_socket;
 	void			*sk_user_data;
+#ifdef CONFIG_X86_USER_INTERRUPTS
+	/*
+	 * UINTR receiver bound to this socket via SIOCUINTR.  Whenever data
+	 * becomes available the kernel additionally posts a user interrupt
+	 * to this UPID on sk_uintr_uvec, in parallel with the normal
+	 * sk_data_ready() wakeup.  The socket owns a UPID reference taken at
+	 * bind time and released on unbind or in __sk_destruct(); the UPID
+	 * itself outlives the receiver task, so a lockless notification
+	 * never dereferences freed memory.  Writers publish with
+	 * smp_store_release() and readers use smp_load_acquire() inside an
+	 * RCU read-side section.
+	 */
+	struct uintr_upid_ctx	*sk_uintr_upid;
+	u8			sk_uintr_uvec;
+#endif
 #ifdef CONFIG_SECURITY
 	void			*sk_security;
 #endif

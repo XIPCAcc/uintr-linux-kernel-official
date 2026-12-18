@@ -3,6 +3,19 @@
 #define _LINUX_UINTR_H
 
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
+
+struct uintr_upid_ctx;
+
+/*
+ * Gate for the TCP socket data-ready UINTR notifications used by the
+ * SIOCUINTR binding.  It shares kernel.uintr_mode, which defaults to 0,
+ * so an untouched boot behaves exactly like an unmodified kernel.
+ */
+static inline bool uintr_sock_notify_enabled(void)
+{
+	return READ_ONCE(uintr_mode) != 0;
+}
 
 #ifdef CONFIG_X86_USER_INTERRUPTS
 
@@ -17,13 +30,6 @@
  * Safe to call from atomic context (no sleeping, spinlock-free).
  */
 int uintr_kern_notify(struct task_struct *task);
-
-/*
- * Returns true if @task is currently a UINTR receiver (has registered
- * a handler and at least one vector).  Used by subsystems that want to
- * validate a bind request early instead of failing at notification time.
- */
-bool uintr_task_is_receiver(struct task_struct *task);
 
 /*
  * Returns true if @task is an active UINTR receiver and @uvec is set in
@@ -41,16 +47,29 @@ bool uintr_task_has_vector(struct task_struct *task, u8 uvec);
  */
 int uintr_kern_notify_vec(struct task_struct *task, u8 uvec);
 
+/*
+ * Pin the UPID of a receiver so it can be notified later without holding
+ * a task reference or re-reading task->thread.upid_ctx.  Returns a
+ * referenced context, or NULL if @task is not an active receiver or
+ * @uvec is not registered.  Release with uintr_upid_put().
+ */
+struct uintr_upid_ctx *uintr_upid_get(struct task_struct *task, u8 uvec);
+
+/* Release a reference taken by uintr_upid_get(); @upid_ctx may be NULL. */
+void uintr_upid_put(struct uintr_upid_ctx *upid_ctx);
+
+/*
+ * Notify a pinned UPID on @uvec.  Returns -EINVAL if the receiver has
+ * exited since the reference was taken or @uvec is no longer
+ * registered.  Atomic-context safe.
+ */
+int uintr_kern_notify_upid(struct uintr_upid_ctx *upid_ctx, u8 uvec);
+
 #else /* !CONFIG_X86_USER_INTERRUPTS */
 
 static inline int uintr_kern_notify(struct task_struct *task)
 {
 	return -EINVAL;
-}
-
-static inline bool uintr_task_is_receiver(struct task_struct *task)
-{
-	return false;
 }
 
 static inline bool uintr_task_has_vector(struct task_struct *task, u8 uvec)
@@ -59,6 +78,22 @@ static inline bool uintr_task_has_vector(struct task_struct *task, u8 uvec)
 }
 
 static inline int uintr_kern_notify_vec(struct task_struct *task, u8 uvec)
+{
+	return -EINVAL;
+}
+
+static inline struct uintr_upid_ctx *uintr_upid_get(struct task_struct *task,
+						    u8 uvec)
+{
+	return NULL;
+}
+
+static inline void uintr_upid_put(struct uintr_upid_ctx *upid_ctx)
+{
+}
+
+static inline int uintr_kern_notify_upid(struct uintr_upid_ctx *upid_ctx,
+					 u8 uvec)
 {
 	return -EINVAL;
 }

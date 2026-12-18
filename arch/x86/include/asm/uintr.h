@@ -33,6 +33,12 @@ struct uintr_upid_ctx {
 	bool receiver_active;		/* Flag for UPID being mapped to a receiver */
 	bool waiting;			/* Flag for UPID blocked in the kernel */
 	unsigned int waiting_cost;	/* Flags for who pays the waiting cost */
+	/*
+	 * Freeing is deferred by an RCU grace period so that lockless
+	 * notification paths (e.g. socket data-ready callbacks) can drop
+	 * the pointer without racing with the last put.
+	 */
+	struct rcu_head rcu;
 };
 
 /* UPID waiting cost */

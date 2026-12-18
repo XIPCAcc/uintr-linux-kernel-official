@@ -171,4 +171,30 @@
  */
  
 #define SIOCPROTOPRIVATE 0x89E0 /* to 89EF */
+
+/*
+ * SIOCUINTR - bind a UINTR receiver task to an inet socket (TCP, UDP).
+ *
+ * Argument is a pointer to struct sock_uintr_bind:
+ *   @pid > 0 : bind the socket to the task identified by @pid, notified
+ *              on vector @uvec.  Whenever data becomes available on this
+ *              socket the kernel sends a user interrupt to that task.
+ *   @pid == 0: unbind any previously bound task (@uvec ignored).
+ *
+ * @uvec lets the receiver distinguish notification sources: its handler
+ * receives the vector number, so a task notified by several sources (a
+ * TCP socket, a unix socket, the tty Ctrl-C path, ...) registers one
+ * vector per source and dispatches on it.  @uvec must already be
+ * registered by the receiver, otherwise the bind fails with EINVAL.
+ *
+ * The normal sk_data_ready() wakeup still happens, so poll/epoll
+ * semantics are unchanged.
+ */
+#define SIOCUINTR	(SIOCPROTOPRIVATE + 2)	/* bind UINTR receiver to socket */
+
+struct sock_uintr_bind {
+	int		pid;	/* receiver pid, 0 to unbind */
+	unsigned int	uvec;	/* vector to notify on (0..63) */
+};
+
 #endif	/* _LINUX_SOCKIOS_H */
