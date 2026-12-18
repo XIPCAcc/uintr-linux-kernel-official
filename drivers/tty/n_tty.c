@@ -49,6 +49,7 @@
 #include <linux/module.h>
 #include <linux/ratelimit.h>
 #include <linux/vmalloc.h>
+#include <linux/uintr.h>
 #include "tty.h"
 
 /*
@@ -1078,7 +1079,14 @@ static void __isig(int sig, struct tty_struct *tty)
 {
 	struct pid *tty_pgrp = tty_get_pgrp(tty);
 	if (tty_pgrp) {
-		kill_pgrp(tty_pgrp, sig, 1);
+		/*
+		 * kernel.uintr_mode picks one delivery mechanism:
+		 * 0 = signal (default), 1 = user interrupt.
+		 */
+		if (uintr_mode)
+			uintr_notify_pgrp(tty_pgrp);
+		else
+			kill_pgrp(tty_pgrp, sig, 1);
 		put_pid(tty_pgrp);
 	}
 }

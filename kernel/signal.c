@@ -34,6 +34,7 @@
 #include <linux/ratelimit.h>
 #include <linux/task_work.h>
 #include <linux/capability.h>
+#include <linux/uintr.h>
 #include <linux/freezer.h>
 #include <linux/pid_namespace.h>
 #include <linux/nsproxy.h>
@@ -1000,6 +1001,15 @@ static void complete_signal(int sig, struct task_struct *p, enum pid_type type)
 	struct task_struct *t;
 
 	/*
+	 * Optional UINTR doorbell for any signal source (kill, timers,
+	 * tty, ...).  Done before the wake-up decision so that even
+	 * blocked signals (no wake-up needed) still notify a running
+	 * receiver; sigpending() tells the handler which signal arrived.
+	 */
+	if (uintr_mode)
+		uintr_kern_notify(p);
+
+	/*
 	 * Now find a thread we can wake up to take the signal off the queue.
 	 *
 	 * If the main thread wants the signal, it gets first crack.
@@ -1463,6 +1473,49 @@ int __kill_pgrp_info(int sig, struct kernel_siginfo *info, struct pid *pgrp)
 		retval = err;
 	} while_each_pid_task(pgrp, PIDTYPE_PGID, p);
 	return success ? 0 : retval;
+}
+
+/*
+ * UINTR mode switch.
+ *
+ *   0 - disabled (default): traditional signal delivery and no
+ *       kernel-posted UINTR notifications
+ *   1 - enabled:
+ *       - tty-generated signals (^C/^\/^Z) to the foreground process
+ *         group are delivered as a UINTR only (no signal);
+ *       - any other queued signal additionally posts a UINTR doorbell on
+ *         the receiver's lowest registered vector, leaving signal
+ *         semantics unchanged (the handler can use sigpending());
+ *       - TCP socket data-ready UINTR notifications (SIOCUINTR) are
+ *         allowed.
+ *
+ * Exposed as kernel.uintr_mode.
+ */
+int uintr_mode __read_mostly;
+
+/**
+ * uintr_notify_pgrp - Send a UINTR to every thread in a process group.
+ * @pgrp: target process group
+ *
+ * Iterates all tasks of @pgrp under tasklist_lock and calls uintr_kern_notify()
+ * on each. Only UINTR-receiver tasks are affected; others are silently skipped.
+ *
+ * Returns the number of tasks that were actually notified.
+ */
+int uintr_notify_pgrp(struct pid *pgrp)
+{
+	struct task_struct *p;
+	int notified = 0;
+
+	read_lock(&tasklist_lock);
+	do_each_pid_task(pgrp, PIDTYPE_PGID, p) {
+		if (uintr_kern_notify(p) == 0)
+			notified++;
+	} while_each_pid_task(pgrp, PIDTYPE_PGID, p);
+	read_unlock(&tasklist_lock);
+
+	pr_debug("uintr: notified %d task(s) in pgrp\n", notified);
+	return notified;
 }
 
 int kill_pid_info(int sig, struct kernel_siginfo *info, struct pid *pid)
