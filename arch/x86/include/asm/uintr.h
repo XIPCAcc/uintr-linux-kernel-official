@@ -23,11 +23,14 @@ struct uintr_upid {
 #define UINTR_UPID_STATUS_BLKD		0x7	/* Blocked waiting for kernel */
 
 
+struct uintr_sock_ready_ctx;
+
 struct uintr_upid_ctx {
 	struct list_head node;
 	struct task_struct *task;	/* Receiver task */
 	u64 uvec_mask;			/* track registered vectors per bit */
 	struct uintr_upid *upid;
+	struct uintr_sock_ready_ctx *sock_ready;
 	/* TODO: Change to kernel kref api */
 	refcount_t refs;
 	bool receiver_active;		/* Flag for UPID being mapped to a receiver */

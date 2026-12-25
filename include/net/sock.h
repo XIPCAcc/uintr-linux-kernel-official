@@ -528,6 +528,8 @@ struct sock {
 	 * RCU read-side section.
 	 */
 	struct uintr_upid_ctx	*sk_uintr_upid;
+	u64			sk_uintr_generation;
+	u32			sk_uintr_slot;
 	u8			sk_uintr_uvec;
 #endif
 #ifdef CONFIG_SECURITY
@@ -2938,6 +2940,15 @@ static inline bool sk_dev_equal_l3scope(struct sock *sk, int dif)
 }
 
 void sock_def_readable(struct sock *sk);
+
+#ifdef CONFIG_X86_USER_INTERRUPTS
+int sock_uintr_bind(struct sock *sk, void __user *arg);
+#else
+static inline int sock_uintr_bind(struct sock *sk, void __user *arg)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 int sock_bindtoindex(struct sock *sk, int ifindex, bool lock_sk);
 void sock_set_timestamp(struct sock *sk, int optname, bool valbool);

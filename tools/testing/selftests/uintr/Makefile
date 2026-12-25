@@ -18,6 +18,7 @@ TEST_GEN_PROGS = ipc_base \
 	syscall_blocking \
 	tty_isig \
 	tcp_uintr_test \
+	tcp_uintr_shared \
 	syscall_wait_indefinite
 
 TEST_GEN_PROGS_EXTENDED = context_switch_ipc

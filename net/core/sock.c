@@ -2073,6 +2073,8 @@ static void __sk_destruct(struct rcu_head *head)
 		struct uintr_upid_ctx *upid_ctx = sk->sk_uintr_upid;
 
 		WRITE_ONCE(sk->sk_uintr_upid, NULL);
+		uintr_sock_ready_unbind(upid_ctx, sk->sk_uintr_slot,
+					sk->sk_uintr_generation);
 		uintr_upid_put(upid_ctx);
 	}
 #endif
@@ -2194,6 +2196,8 @@ struct sock *sk_clone_lock(const struct sock *sk, const gfp_t priority)
 	 * parent keeps owning its reference.
 	 */
 	newsk->sk_uintr_upid = NULL;
+	newsk->sk_uintr_generation = 0;
+	newsk->sk_uintr_slot = 0;
 	newsk->sk_uintr_uvec = 0;
 #endif
 
@@ -3233,6 +3237,110 @@ static void sock_def_error_report(struct sock *sk)
 
 #ifdef CONFIG_X86_USER_INTERRUPTS
 /*
+ * Bind or unbind a UINTR receiver task to this socket (SIOCUINTR).
+ *
+ * @arg points to struct sock_uintr_bind:
+ *   @pid  > 0: bind the socket to the task identified by @pid and notify
+ *              it on vector @uvec whenever sock_def_readable() runs.
+ *   @pid == 0: unbind and release the previous UPID reference.
+ *
+ * The socket holds a reference on the receiver's UPID (not the task), so
+ * notifications remain valid across receiver exit and are skipped once
+ * the receiver is gone.  The normal poll/epoll wakeup semantics are left
+ * unchanged.
+ *
+ * Returns 0 on success, -ESRCH if @pid does not exist, -EINVAL if @uvec
+ * is out of range, not registered by the receiver, or @cookie is zero,
+ * -ENOSPC if the receiver's shared-ready page is full, -EOPNOTSUPP when
+ * kernel.uintr_mode is disabled, and -EFAULT on copy_from_user failure.
+ */
+int sock_uintr_bind(struct sock *sk, void __user *arg)
+{
+	struct sock_uintr_bind b;
+	struct uintr_upid_ctx *upid_ctx, *old;
+	struct task_struct *task;
+	u64 old_generation, generation;
+	u32 old_slot, slot;
+	int err = 0;
+
+	if (copy_from_user(&b, arg, sizeof(b)))
+		return -EFAULT;
+
+	/* Feature is off by default; keep unbind working in any case. */
+	if (b.pid > 0 && !uintr_sock_notify_enabled())
+		return -EOPNOTSUPP;
+
+	/*
+	 * Serialize bind/unbind requests on this socket: the swap below has
+	 * exactly one writer, so the previous reference is dropped once and
+	 * a concurrently installed binding is never leaked.
+	 */
+	lock_sock(sk);
+
+	if (b.pid == 0) {	/* unbind, @uvec ignored */
+		old = smp_load_acquire(&sk->sk_uintr_upid);
+		smp_store_release(&sk->sk_uintr_upid, NULL);
+		if (old) {
+			uintr_sock_ready_unbind(old, READ_ONCE(sk->sk_uintr_slot),
+						READ_ONCE(sk->sk_uintr_generation));
+			uintr_upid_put(old);
+		}
+		goto out;
+	}
+	if (b.pid < 0 || b.uvec >= 64)	/* UINTR vectors are 0..63 */
+		goto out_einval;
+
+	rcu_read_lock();
+	task = find_task_by_vpid(b.pid);
+	if (task)
+		get_task_struct(task);
+	rcu_read_unlock();
+
+	if (!task) {
+		err = -ESRCH;
+		goto out;
+	}
+
+	/*
+	 * Pin the receiver's UPID.  This validates that the task is an
+	 * active UINTR receiver with @uvec registered, and keeps the
+	 * context alive after the receiver exits so the softirq notify
+	 * path never touches a freed UPID.
+	 */
+	upid_ctx = uintr_upid_get(task, b.uvec);
+	put_task_struct(task);
+	if (!upid_ctx)
+		goto out_einval;
+
+	err = uintr_sock_ready_bind(upid_ctx, b.cookie, &slot, &generation);
+	if (err) {
+		uintr_upid_put(upid_ctx);
+		goto out;
+	}
+
+	old = smp_load_acquire(&sk->sk_uintr_upid);
+	old_slot = READ_ONCE(sk->sk_uintr_slot);
+	old_generation = READ_ONCE(sk->sk_uintr_generation);
+	WRITE_ONCE(sk->sk_uintr_uvec, b.uvec);
+	WRITE_ONCE(sk->sk_uintr_slot, slot);
+	WRITE_ONCE(sk->sk_uintr_generation, generation);
+	smp_store_release(&sk->sk_uintr_upid, upid_ctx);
+	if (old) {
+		uintr_sock_ready_unbind(old, old_slot, old_generation);
+		uintr_upid_put(old);
+	}
+
+	goto out;
+
+out_einval:
+	err = -EINVAL;
+out:
+	release_sock(sk);
+	return err;
+}
+EXPORT_SYMBOL(sock_uintr_bind);
+
+/*
  * Post a user interrupt to the receiver bound to this socket with
  * SIOCUINTR, if any.  Runs next to the regular data-ready wakeup, in
  * softirq context, so it must not sleep.
@@ -3254,7 +3362,9 @@ static void sock_uintr_notify(struct sock *sk)
 
 	rcu_read_lock();
 	upid_ctx = smp_load_acquire(&sk->sk_uintr_upid);
-	if (upid_ctx)
+	if (upid_ctx &&
+	    uintr_sock_ready_set(upid_ctx, READ_ONCE(sk->sk_uintr_slot),
+				 READ_ONCE(sk->sk_uintr_generation)) == 0)
 		uintr_kern_notify_upid(upid_ctx, READ_ONCE(sk->sk_uintr_uvec));
 	rcu_read_unlock();
 }

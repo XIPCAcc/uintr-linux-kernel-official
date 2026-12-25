@@ -17,6 +17,7 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/socket.h>
+#include <linux/sockios.h>
 #include <linux/file.h>
 #include <linux/uaccess.h>
 #include <linux/net.h>
@@ -1366,6 +1367,16 @@ static struct proto xsk_proto = {
 	.obj_size =	sizeof(struct xdp_sock),
 };
 
+static int xsk_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
+{
+	switch (cmd) {
+	case SIOCUINTR:
+		return sock_uintr_bind(sock->sk, (void __user *)arg);
+	default:
+		return -ENOIOCTLCMD;
+	}
+}
+
 static const struct proto_ops xsk_proto_ops = {
 	.family		= PF_XDP,
 	.owner		= THIS_MODULE,
@@ -1376,7 +1387,7 @@ static const struct proto_ops xsk_proto_ops = {
 	.accept		= sock_no_accept,
 	.getname	= sock_no_getname,
 	.poll		= xsk_poll,
-	.ioctl		= sock_no_ioctl,
+	.ioctl		= xsk_ioctl,
 	.listen		= sock_no_listen,
 	.shutdown	= sock_no_shutdown,
 	.setsockopt	= xsk_setsockopt,

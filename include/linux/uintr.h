@@ -65,6 +65,14 @@ void uintr_upid_put(struct uintr_upid_ctx *upid_ctx);
  */
 int uintr_kern_notify_upid(struct uintr_upid_ctx *upid_ctx, u8 uvec);
 
+/* Socket-ready shared-page operations used by SIOCUINTR. */
+int uintr_sock_ready_bind(struct uintr_upid_ctx *upid_ctx, u64 cookie,
+			  unsigned int *slot, u64 *generation);
+void uintr_sock_ready_unbind(struct uintr_upid_ctx *upid_ctx,
+			     unsigned int slot, u64 generation);
+int uintr_sock_ready_set(struct uintr_upid_ctx *upid_ctx,
+			 unsigned int slot, u64 generation);
+
 #else /* !CONFIG_X86_USER_INTERRUPTS */
 
 static inline int uintr_kern_notify(struct task_struct *task)

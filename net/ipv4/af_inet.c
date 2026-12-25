@@ -923,94 +923,6 @@ EXPORT_SYMBOL(inet_shutdown);
  *	There's a good 20K of config code hanging around the kernel.
  */
 
-#ifdef CONFIG_X86_USER_INTERRUPTS
-/*
- * Bind or unbind a UINTR receiver task to this socket (SIOCUINTR).
- *
- * @pid == 0: unbind (release the previous UPID reference).
- * @pid  > 0: look up the task and bind it; whenever data becomes
- *            available on this socket the kernel posts a user interrupt
- *            on vector @uvec, which the task must have registered.
- *
- * The socket holds a reference on the receiver's UPID, not on the task,
- * so notifications stay valid across receiver exit and are skipped once
- * the receiver is gone.
- *
- * The normal sk_data_ready() wakeup is unaffected, so poll/epoll
- * semantics do not change.
- *
- * Returns 0 on success, -ESRCH if the pid does not exist, -EINVAL if
- * @uvec is out of range or not registered by the receiver.
- */
-static int inet_uintr_bind(struct sock *sk, void __user *arg)
-{
-	struct sock_uintr_bind b;
-	struct uintr_upid_ctx *upid_ctx, *old;
-	struct task_struct *task;
-	int err = 0;
-
-	if (copy_from_user(&b, arg, sizeof(b)))
-		return -EFAULT;
-
-	/* Feature is off by default; keep unbind working in any case. */
-	if (b.pid > 0 && !uintr_sock_notify_enabled())
-		return -EOPNOTSUPP;
-
-	/*
-	 * Serialize bind/unbind requests on this socket: the swap below has
-	 * exactly one writer, so the previous reference is dropped once and
-	 * a concurrently installed binding is never leaked.
-	 */
-	lock_sock(sk);
-
-	if (b.pid == 0) {	/* unbind, @uvec ignored */
-		old = smp_load_acquire(&sk->sk_uintr_upid);
-		smp_store_release(&sk->sk_uintr_upid, NULL);
-		if (old)
-			uintr_upid_put(old);
-		goto out;
-	}
-	if (b.pid < 0 || b.uvec >= 64)	/* UINTR vectors are 0..63 */
-		goto out_einval;
-
-	rcu_read_lock();
-	task = find_task_by_vpid(b.pid);
-	if (task)
-		get_task_struct(task);
-	rcu_read_unlock();
-
-	if (!task) {
-		err = -ESRCH;
-		goto out;
-	}
-
-	/*
-	 * Pin the receiver's UPID.  This validates that the task is an
-	 * active UINTR receiver with @uvec registered, and keeps the
-	 * context alive after the receiver exits so the softirq notify
-	 * path never touches a freed UPID.
-	 */
-	upid_ctx = uintr_upid_get(task, b.uvec);
-	put_task_struct(task);
-	if (!upid_ctx)
-		goto out_einval;
-
-	WRITE_ONCE(sk->sk_uintr_uvec, b.uvec);
-	old = smp_load_acquire(&sk->sk_uintr_upid);
-	smp_store_release(&sk->sk_uintr_upid, upid_ctx);
-	if (old)
-		uintr_upid_put(old);
-
-	goto out;
-
-out_einval:
-	err = -EINVAL;
-out:
-	release_sock(sk);
-	return err;
-}
-#endif /* CONFIG_X86_USER_INTERRUPTS */
-
 int inet_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
 {
 	struct sock *sk = sock->sk;
@@ -1058,11 +970,7 @@ int inet_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
 		err = devinet_ioctl(net, cmd, &ifr);
 		break;
 	case SIOCUINTR:
-#ifdef CONFIG_X86_USER_INTERRUPTS
-		err = inet_uintr_bind(sk, p);
-#else
-		err = -EOPNOTSUPP;
-#endif
+		err = sock_uintr_bind(sk, p);
 		break;
 	default:
 		if (sk->sk_prot->ioctl)

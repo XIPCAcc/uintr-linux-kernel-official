@@ -8,8 +8,13 @@
 #define pr_fmt(fmt)    "uintr: " fmt
 
 #include <linux/anon_inodes.h>
+#include <linux/atomic.h>
+#include <linux/bitmap.h>
+#include <linux/build_bug.h>
 #include <linux/fdtable.h>
 #include <linux/hrtimer.h>
+#include <linux/mm.h>
+#include <linux/mutex.h>
 #include <linux/rcupdate.h>
 #include <linux/refcount.h>
 #include <linux/sched.h>
@@ -42,6 +47,61 @@ struct uvecfd_ctx {
 	//struct list_head sender_list;
 #endif
 };
+
+struct uintr_sock_ready_ctx {
+	struct uintr_sock_ready_area *area;
+	struct page *page;
+	spinlock_t lock;
+	DECLARE_BITMAP(active, UINTR_SOCK_READY_SLOTS);
+	u64 generation[UINTR_SOCK_READY_SLOTS];
+};
+
+static_assert(sizeof(struct uintr_sock_ready_area) == PAGE_SIZE);
+static_assert(UINTR_SOCK_READY_WORDS * 64 >= UINTR_SOCK_READY_SLOTS);
+
+static DEFINE_MUTEX(uintr_sock_ready_init_lock);
+/* Global values also reject mixed UPID/metadata reads during cross-task rebind. */
+static atomic64_t uintr_sock_ready_generation = ATOMIC64_INIT(0);
+
+/* Process-context lazy allocation; the returned context lives with the UPID. */
+static struct uintr_sock_ready_ctx *
+uintr_sock_ready_ctx_get(struct uintr_upid_ctx *upid_ctx)
+{
+	struct uintr_sock_ready_ctx *ready;
+	struct page *page;
+
+	/* The context is published once and freed only after the last UPID ref. */
+	ready = smp_load_acquire(&upid_ctx->sock_ready);
+	if (ready)
+		return ready;
+
+	mutex_lock(&uintr_sock_ready_init_lock);
+	ready = upid_ctx->sock_ready;
+	if (ready)
+		goto out;
+
+	ready = kzalloc(sizeof(*ready), GFP_KERNEL);
+	if (!ready) {
+		ready = ERR_PTR(-ENOMEM);
+		goto out;
+	}
+
+	page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!page) {
+		kfree(ready);
+		ready = ERR_PTR(-ENOMEM);
+		goto out;
+	}
+
+	ready->page = page;
+	ready->area = page_address(page);
+	spin_lock_init(&ready->lock);
+	/* Publish only after the shared page and its lock are initialized. */
+	smp_store_release(&upid_ctx->sock_ready, ready);
+out:
+	mutex_unlock(&uintr_sock_ready_init_lock);
+	return ready;
+}
 
 /* Definitions to make the compiler happy */
 static void uintr_remove_task_wait(struct task_struct *task);
@@ -87,6 +147,12 @@ static void free_upid_rcu(struct rcu_head *head)
 	struct uintr_upid_ctx *upid_ctx = container_of(head, struct uintr_upid_ctx,
 						      rcu);
 
+	struct uintr_sock_ready_ctx *ready = upid_ctx->sock_ready;
+
+	if (ready) {
+		__free_page(ready->page);
+		kfree(ready);
+	}
 	put_task_struct(upid_ctx->task);
 	kfree(upid_ctx->upid);
 	upid_ctx->upid = NULL;
@@ -245,11 +311,31 @@ static int uvecfd_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+static int uvecfd_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct uvecfd_ctx *uvecfd_ctx = file->private_data;
+	struct uintr_sock_ready_ctx *ready;
+
+	if (vma->vm_pgoff || vma_pages(vma) != 1 ||
+	    !(vma->vm_flags & VM_SHARED) || !(vma->vm_flags & VM_WRITE))
+		return -EINVAL;
+	if (uvecfd_ctx->upid_ctx->task != current)
+		return -EPERM;
+
+	ready = uintr_sock_ready_ctx_get(uvecfd_ctx->upid_ctx);
+	if (IS_ERR(ready))
+		return PTR_ERR(ready);
+
+	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
+	return vm_insert_page(vma, vma->vm_start, ready->page);
+}
+
 static const struct file_operations uvecfd_fops = {
 #ifdef CONFIG_PROC_FS
 	.show_fdinfo	= uvecfd_show_fdinfo,
 #endif
 	.release	= uvecfd_release,
+	.mmap		= uvecfd_mmap,
 	.llseek		= noop_llseek,
 };
 
@@ -280,7 +366,7 @@ SYSCALL_DEFINE2(uintr_vector_fd, u64, vector, unsigned int, flags)
 	/* TODO: Get user input for flags - UFD_CLOEXEC */
 	/* Check: Do we need O_NONBLOCK? */
 	uvecfd = anon_inode_getfd("[uvecfd]", &uvecfd_fops, uvecfd_ctx,
-				  O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+				  O_RDWR | O_CLOEXEC | O_NONBLOCK);
 
 	if (uvecfd < 0) {
 		ret = uvecfd;
@@ -1370,6 +1456,89 @@ void uintr_upid_put(struct uintr_upid_ctx *upid_ctx)
 		put_upid_ref(upid_ctx);
 }
 EXPORT_SYMBOL_GPL(uintr_upid_put);
+
+int uintr_sock_ready_bind(struct uintr_upid_ctx *upid_ctx, u64 cookie,
+			  unsigned int *slot, u64 *generation)
+{
+	struct uintr_sock_ready_ctx *ready;
+	unsigned long flags;
+	unsigned int i;
+	u64 gen;
+
+	if (!cookie)
+		return -EINVAL;
+
+	ready = uintr_sock_ready_ctx_get(upid_ctx);
+	if (IS_ERR(ready))
+		return PTR_ERR(ready);
+
+	spin_lock_irqsave(&ready->lock, flags);
+	i = find_first_zero_bit(ready->active, UINTR_SOCK_READY_SLOTS);
+	if (i == UINTR_SOCK_READY_SLOTS) {
+		spin_unlock_irqrestore(&ready->lock, flags);
+		return -ENOSPC;
+	}
+
+	gen = atomic64_inc_return(&uintr_sock_ready_generation);
+	if (unlikely(!gen))
+		gen = atomic64_inc_return(&uintr_sock_ready_generation);
+	ready->generation[i] = gen;
+	WRITE_ONCE(ready->area->cookies[i], cookie);
+	set_bit(i, ready->active);
+	spin_unlock_irqrestore(&ready->lock, flags);
+
+	*slot = i;
+	*generation = gen;
+	return 0;
+}
+
+void uintr_sock_ready_unbind(struct uintr_upid_ctx *upid_ctx,
+			     unsigned int slot, u64 generation)
+{
+	struct uintr_sock_ready_ctx *ready;
+	unsigned long flags;
+
+	if (slot >= UINTR_SOCK_READY_SLOTS)
+		return;
+	ready = READ_ONCE(upid_ctx->sock_ready);
+	if (!ready)
+		return;
+
+	spin_lock_irqsave(&ready->lock, flags);
+	if (test_bit(slot, ready->active) &&
+	    ready->generation[slot] == generation) {
+		clear_bit(slot, ready->active);
+		clear_bit(slot, (unsigned long *)ready->area->ready);
+		WRITE_ONCE(ready->area->cookies[slot], 0);
+	}
+	spin_unlock_irqrestore(&ready->lock, flags);
+}
+
+int uintr_sock_ready_set(struct uintr_upid_ctx *upid_ctx,
+			 unsigned int slot, u64 generation)
+{
+	struct uintr_sock_ready_ctx *ready;
+	unsigned long flags;
+	int ret = -EINVAL;
+
+	if (slot >= UINTR_SOCK_READY_SLOTS)
+		return -EINVAL;
+	/* Pair with the one-time release publication of the ready context. */
+	ready = smp_load_acquire(&upid_ctx->sock_ready);
+	if (!ready)
+		return -EINVAL;
+
+	spin_lock_irqsave(&ready->lock, flags);
+	if (test_bit(slot, ready->active) &&
+	    ready->generation[slot] == generation) {
+		/* The cookie was stored before the binding became active. */
+		smp_wmb();
+		set_bit(slot, (unsigned long *)ready->area->ready);
+		ret = 0;
+	}
+	spin_unlock_irqrestore(&ready->lock, flags);
+	return ret;
+}
 
 /**
  * uintr_kern_notify_upid - Notify a pinned UPID on a specific vector.

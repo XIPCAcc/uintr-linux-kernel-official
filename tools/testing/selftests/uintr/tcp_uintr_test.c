@@ -56,6 +56,7 @@
 struct sock_uintr_bind {
 	int		pid;	/* receiver pid, 0 to unbind */
 	unsigned int	uvec;	/* vector to notify on (0..63) */
+	unsigned long long cookie; /* application-defined socket ID */
 };
 
 #define ROUNDS		2000
@@ -199,7 +200,11 @@ static int run_receiver(int fd)
 	}
 
 	/* Bind ourselves with an explicit vector for the TCP source. */
-	struct sock_uintr_bind bind = { .pid = getpid(), .uvec = UVEC_TCP };
+	struct sock_uintr_bind bind = {
+		.pid = getpid(),
+		.uvec = UVEC_TCP,
+		.cookie = 1,
+	};
 
 	if (ioctl(fd, SIOCUINTR, &bind) < 0) {
 		perror("ioctl SIOCUINTR bind");

@@ -19,6 +19,7 @@
 #ifndef _LINUX_SOCKIOS_H
 #define _LINUX_SOCKIOS_H
 
+#include <linux/types.h>
 #include <asm/bitsperlong.h>
 #include <asm/sockios.h>
 
@@ -173,19 +174,24 @@
 #define SIOCPROTOPRIVATE 0x89E0 /* to 89EF */
 
 /*
- * SIOCUINTR - bind a UINTR receiver task to an inet socket (TCP, UDP).
+ * SIOCUINTR - bind a UINTR receiver task to a socket (TCP, UDP, AF_XDP, ...).
  *
  * Argument is a pointer to struct sock_uintr_bind:
  *   @pid > 0 : bind the socket to the task identified by @pid, notified
  *              on vector @uvec.  Whenever data becomes available on this
  *              socket the kernel sends a user interrupt to that task.
- *   @pid == 0: unbind any previously bound task (@uvec ignored).
+ *   @pid == 0: unbind any previously bound task (@uvec and @cookie ignored).
  *
  * @uvec lets the receiver distinguish notification sources: its handler
  * receives the vector number, so a task notified by several sources (a
  * TCP socket, a unix socket, the tty Ctrl-C path, ...) registers one
  * vector per source and dispatches on it.  @uvec must already be
  * registered by the receiver, otherwise the bind fails with EINVAL.
+ *
+ * @cookie is a nonzero application-defined socket identifier.  The kernel
+ * stores it in the uvecfd shared-ready page and sets the corresponding bit
+ * before posting a user interrupt.  See struct uintr_sock_ready_area in
+ * asm/uintr.h.  Bind fails with ENOSPC when all shared-page slots are used.
  *
  * The normal sk_data_ready() wakeup still happens, so poll/epoll
  * semantics are unchanged.
@@ -195,6 +201,7 @@
 struct sock_uintr_bind {
 	int		pid;	/* receiver pid, 0 to unbind */
 	unsigned int	uvec;	/* vector to notify on (0..63) */
+	__u64		cookie;	/* nonzero application-defined socket ID */
 };
 
 #endif	/* _LINUX_SOCKIOS_H */
