@@ -70,6 +70,12 @@ int uintr_sock_ready_bind(struct uintr_upid_ctx *upid_ctx, u64 cookie,
 			  unsigned int *slot, u64 *generation);
 void uintr_sock_ready_unbind(struct uintr_upid_ctx *upid_ctx,
 			     unsigned int slot, u64 generation);
+/*
+ * Mark @slot ready.  Returns 0 when the ready bit was newly set and the
+ * caller should post the user interrupt, -EALREADY when the bit was still
+ * set (not yet consumed by the receiver) and the interrupt is coalesced,
+ * or -EINVAL when the binding is stale.
+ */
 int uintr_sock_ready_set(struct uintr_upid_ctx *upid_ctx,
 			 unsigned int slot, u64 generation);
 

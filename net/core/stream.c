@@ -43,6 +43,8 @@ void sk_stream_write_space(struct sock *sk)
 		if (wq && wq->fasync_list && !(sk->sk_shutdown & SEND_SHUTDOWN))
 			sock_wake_async(wq, SOCK_WAKE_SPACE, POLL_OUT);
 		rcu_read_unlock();
+
+		sock_uintr_notify(sk);
 	}
 }
 

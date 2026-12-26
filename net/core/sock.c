@@ -3221,6 +3221,8 @@ static void sock_def_wakeup(struct sock *sk)
 	if (skwq_has_sleeper(wq))
 		wake_up_interruptible_all(&wq->wait);
 	rcu_read_unlock();
+
+	sock_uintr_notify(sk);
 }
 
 static void sock_def_error_report(struct sock *sk)
@@ -3342,18 +3344,23 @@ EXPORT_SYMBOL(sock_uintr_bind);
 
 /*
  * Post a user interrupt to the receiver bound to this socket with
- * SIOCUINTR, if any.  Runs next to the regular data-ready wakeup, in
- * softirq context, so it must not sleep.
+ * SIOCUINTR, if any.  Runs next to the regular read-ready, write-space
+ * and state-change wakeups, in softirq context, so it must not sleep.
  *
  * Gated by kernel.uintr_mode: when it is 0 (the default) the UINTR
  * path is skipped entirely on TCP sockets, so the networking fast path
  * matches an unmodified kernel.
  *
+ * The shared ready bit coalesces events: while the receiver has not
+ * consumed the previous bit, uintr_sock_ready_set() reports -EALREADY
+ * and the interrupt is skipped, so chatty paths (ACKs advancing the send
+ * window, failed tcp_sendmsg, ...) cannot cause an interrupt storm.
+ *
  * The socket holds a UPID reference, and the last put is RCU deferred,
  * so the RCU read-side section is enough to keep the context valid even
  * if unbind or socket teardown runs concurrently.
  */
-static void sock_uintr_notify(struct sock *sk)
+void sock_uintr_notify(struct sock *sk)
 {
 	struct uintr_upid_ctx *upid_ctx;
 
@@ -3368,11 +3375,7 @@ static void sock_uintr_notify(struct sock *sk)
 		uintr_kern_notify_upid(upid_ctx, READ_ONCE(sk->sk_uintr_uvec));
 	rcu_read_unlock();
 }
-#else
-static void sock_uintr_notify(struct sock *sk)
-{
-}
-#endif
+#endif /* CONFIG_X86_USER_INTERRUPTS */
 
 void sock_def_readable(struct sock *sk)
 {
@@ -3392,13 +3395,15 @@ void sock_def_readable(struct sock *sk)
 static void sock_def_write_space(struct sock *sk)
 {
 	struct socket_wq *wq;
+	bool writeable;
 
 	rcu_read_lock();
 
 	/* Do not wake up a writer until he can make "significant"
 	 * progress.  --DaveM
 	 */
-	if (sock_writeable(sk)) {
+	writeable = sock_writeable(sk);
+	if (writeable) {
 		wq = rcu_dereference(sk->sk_wq);
 		if (skwq_has_sleeper(wq))
 			wake_up_interruptible_sync_poll(&wq->wait, EPOLLOUT |
@@ -3409,6 +3414,9 @@ static void sock_def_write_space(struct sock *sk)
 	}
 
 	rcu_read_unlock();
+
+	if (writeable)
+		sock_uintr_notify(sk);
 }
 
 /* An optimised version of sock_def_write_space(), should only be called

@@ -2943,10 +2943,14 @@ void sock_def_readable(struct sock *sk);
 
 #ifdef CONFIG_X86_USER_INTERRUPTS
 int sock_uintr_bind(struct sock *sk, void __user *arg);
+void sock_uintr_notify(struct sock *sk);
 #else
 static inline int sock_uintr_bind(struct sock *sk, void __user *arg)
 {
 	return -EOPNOTSUPP;
+}
+static inline void sock_uintr_notify(struct sock *sk)
+{
 }
 #endif
 

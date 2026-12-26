@@ -1531,10 +1531,18 @@ int uintr_sock_ready_set(struct uintr_upid_ctx *upid_ctx,
 	spin_lock_irqsave(&ready->lock, flags);
 	if (test_bit(slot, ready->active) &&
 	    ready->generation[slot] == generation) {
-		/* The cookie was stored before the binding became active. */
+		/*
+		 * The cookie was stored before the binding became active.
+		 * If the receiver has not consumed the previous ready bit
+		 * yet, keep it set and report -EALREADY so the caller skips
+		 * the interrupt: events for one socket coalesce into a single
+		 * pending bit.
+		 */
 		smp_wmb();
-		set_bit(slot, (unsigned long *)ready->area->ready);
-		ret = 0;
+		if (test_and_set_bit(slot, (unsigned long *)ready->area->ready))
+			ret = -EALREADY;
+		else
+			ret = 0;
 	}
 	spin_unlock_irqrestore(&ready->lock, flags);
 	return ret;

@@ -198,6 +198,46 @@ static int wait_for_cookies(const uint64_t *wanted, int wanted_count,
 	return -1;
 }
 
+static void consume_ready(void)
+{
+	uint64_t tmp[16];
+
+	while (claim_ready(tmp, 16) > 0)
+		;
+}
+
+static int wait_for_interrupt(unsigned int old_interrupts)
+{
+	unsigned long spin;
+
+	for (spin = 0; spin < SPIN_LIMIT; spin++) {
+		if (__atomic_load_n(&ready_interrupts, __ATOMIC_RELAXED) >
+		    old_interrupts)
+			return 0;
+		cpu_relax();
+	}
+	return -1;
+}
+
+/* Wait until @wanted shows up in the ready bits, regardless of interrupt count. */
+static int wait_for_cookie(uint64_t wanted, uint64_t *seen, int *seen_count)
+{
+	unsigned long spin;
+
+	*seen_count = 0;
+	for (spin = 0; spin < SPIN_LIMIT; spin++) {
+		int n = claim_ready(seen + *seen_count, 16 - *seen_count);
+
+		if (n < 0)
+			return -1;
+		*seen_count += n;
+		if (cookie_seen(seen, *seen_count, wanted))
+			return 0;
+		cpu_relax();
+	}
+	return -1;
+}
+
 static int check_cookies(const uint64_t *seen, int seen_count,
 			 const uint64_t *wanted, int wanted_count)
 {
@@ -242,7 +282,8 @@ int main(void)
 	uint64_t first[1], second[2], rebound[1];
 	struct sock_uintr_bind bind;
 	uint64_t seen[16];
-	unsigned int old_interrupts;
+	unsigned int old_interrupts, mid_interrupts;
+	unsigned long spin;
 	int listener = -1, uvecfd = -1;
 	unsigned short port;
 	int seen_count, i;
@@ -374,6 +415,101 @@ int main(void)
 	if (drain_socket(cookie_fd(rebound[0])))
 		goto out;
 	printf("[OK] rebound slot returned only its new cookie\n");
+
+	/*
+	 * Coalescing: while a ready bit is still pending (not consumed by the
+	 * receiver), further events must not post another interrupt.
+	 */
+	consume_ready();
+	old_interrupts = __atomic_load_n(&ready_interrupts, __ATOMIC_RELAXED);
+	if (send(tx[0], "f", 1, 0) != 1 ||
+	    wait_for_interrupt(old_interrupts)) {
+		fprintf(stderr, "read-ready interrupt missing\n");
+		goto out;
+	}
+	mid_interrupts = __atomic_load_n(&ready_interrupts, __ATOMIC_RELAXED);
+	if (send(tx[0], "g", 1, 0) != 1) {
+		perror("send");
+		goto out;
+	}
+	for (spin = 0; spin < 5000000; spin++)
+		cpu_relax();
+	if (__atomic_load_n(&ready_interrupts, __ATOMIC_RELAXED) !=
+	    mid_interrupts) {
+		fprintf(stderr, "interrupt sent while ready bit was still set\n");
+		goto out;
+	}
+	if (claim_ready(seen, 16) != 1 ||
+	    check_cookies(seen, 1, &cookies[0], 1)) {
+		fprintf(stderr, "pending ready bit did not yield the cookie\n");
+		goto out;
+	}
+	if (drain_socket(rx[0]))
+		goto out;
+	printf("[OK] pending ready bit suppressed a second interrupt\n");
+
+	/*
+	 * State change: the sender's FIN moves the receiver to CLOSE_WAIT and
+	 * calls sk_state_change(), which notifies the bound socket.
+	 */
+	consume_ready();
+	old_interrupts = __atomic_load_n(&ready_interrupts, __ATOMIC_RELAXED);
+	if (shutdown(tx[0], SHUT_WR) < 0) {
+		perror("shutdown");
+		goto out;
+	}
+	if (wait_for_cookies(&cookies[0], 1, old_interrupts, seen,
+			     &seen_count) ||
+	    check_cookies(seen, seen_count, &cookies[0], 1)) {
+		fprintf(stderr, "state-change notification failed\n");
+		goto out;
+	}
+	if (drain_socket(rx[0]))
+		goto out;
+	printf("[OK] state change notified the bound socket\n");
+
+	/*
+	 * Write space: fill the send buffer until EAGAIN, then let ACKs free
+	 * it, which calls sk_stream_write_space() and notifies the socket.
+	 */
+	{
+		int sndbuf = 4096;
+		char fillbuf[4096];
+		size_t sent = 0, got = 0;
+
+		consume_ready();
+		setsockopt(rx[2], SOL_SOCKET, SO_SNDBUF, &sndbuf,
+			   sizeof(sndbuf));
+		memset(fillbuf, 'w', sizeof(fillbuf));
+		for (;;) {
+			ssize_t n = send(rx[2], fillbuf, sizeof(fillbuf), 0);
+
+			if (n > 0) {
+				sent += n;
+				continue;
+			}
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break;
+			perror("fill send buffer");
+			goto out;
+		}
+		consume_ready();
+		while (got < sent) {
+			ssize_t n = recv(tx[2], fillbuf, sizeof(fillbuf), 0);
+
+			if (n <= 0) {
+				perror("recv write-space data");
+				goto out;
+			}
+			got += n;
+		}
+		if (wait_for_cookie(cookies[2], seen, &seen_count) ||
+		    check_cookies(seen, seen_count, &cookies[2], 1)) {
+			fprintf(stderr, "write-space notification failed\n");
+			goto out;
+		}
+		printf("[OK] write-space notification delivered after ACKs freed the send buffer\n");
+	}
 
 	ret = __atomic_load_n(&unexpected_vectors, __ATOMIC_RELAXED) ? 1 : 0;
 out:
